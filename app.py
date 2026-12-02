@@ -2,7 +2,7 @@
 import os, re, json, time, hmac, hashlib, base64, math, collections, urllib.request
 import streamlit as st
 st.set_page_config(page_title="MiniLLM", page_icon="🧱")
-for k in ("ANTHROPIC_API_KEY", "MINILLM_SECRET"):   # secrets -> env (before the stack loads)
+for k in ("ANTHROPIC_API_KEY", "LLM_API_KEY", "MINILLM_SECRET"):   # secrets -> env (before the stack loads)
     try:
         if k in st.secrets: os.environ[k] = st.secrets[k]
     except Exception: pass
@@ -17,10 +17,17 @@ def log(ev, **kw):
 
 # ---------- 07 CACHE + ROUTER ----------
 CACHE = st.cache_resource(lambda: {})()   # survives Streamlit reruns
-MODELS = {"small": "claude-haiku-5-5", "big": "claude-sonnet-5-5"}
+PROVIDERS = {  # name: (base_url, small model, big model) -- all editable in sidebar
+    "Ollama (local, open-source)": ("http://localhost:11434/v1", "llama3.2:3b", "llama3.1:8b"),
+    "Groq (hosted open-source)": ("https://api.groq.com/openai/v1", "llama-3.1-8b-instant", "llama-3.3-70b-versatile"),
+    "OpenRouter (hosted open-source)": ("https://openrouter.ai/api/v1", "meta-llama/llama-3.1-8b-instruct", "meta-llama/llama-3.3-70b-instruct"),
+    "Custom OpenAI-compatible (vLLM, LM Studio...)": ("http://localhost:8000/v1", "model-small", "model-big"),
+    "Anthropic": ("", "claude-haiku-5-5", "claude-sonnet-5-5"),
+}
+def cfg(): return st.session_state.get("cfg") or {"prov": "Anthropic", "url": "", "small": "claude-haiku-5-5", "big": "claude-sonnet-5-5", "key": os.getenv("ANTHROPIC_API_KEY", "")}
 def route(q, ctx):
     hard = len(q) > 200 or re.search(r"\b(analy[sz]e|compare|explain why|write code|plan)\b", q, re.I)
-    return MODELS["big" if hard else "small"]   # cheap model by default saves tokens
+    return cfg()["big" if hard else "small"]   # cheap model by default saves tokens
 def ckey(user_role, q, ctx):
     return hashlib.sha256(f"{user_role}|{q.lower().strip()}|{ctx}".encode()).hexdigest()
 
@@ -84,17 +91,28 @@ def system(role, ctx):
 
 # ---------- 01 API CALL ----------
 def llm(model, sys, msgs, max_tokens=300):
-    key = os.getenv("ANTHROPIC_API_KEY")
-    if not key:  # mock
-        u = msgs[-1]["content"]
-        m = re.search(r"calc (.+)", u)
-        if m and "calc" in sys and len(msgs) == 1: return {"text": 'TOOL {"name":"calc","args":{"expr":"%s"}}' % m[1], "in": 10, "out": 10}
-        return {"text": f"[mock:{model}] " + (sys.split("CONTEXT:\n")[-1][:120] if "CONTEXT:" in sys else "ok"), "in": len(sys + u) // 4, "out": 20}
-    req = urllib.request.Request("https://api.anthropic.com/v1/messages",
-        json.dumps({"model": model, "max_tokens": max_tokens, "system": sys, "messages": msgs}).encode(),
-        {"x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json"})
-    r = json.load(urllib.request.urlopen(req, timeout=60))
-    return {"text": r["content"][0]["text"], "in": r["usage"]["input_tokens"], "out": r["usage"]["output_tokens"]}
+    c = cfg(); key = c["key"]
+    if c["prov"] == "Anthropic":
+        if not key:  # mock
+            u = msgs[-1]["content"]; m = re.search(r"calc (.+)", u)
+            if m and "calc" in sys and len(msgs) == 1: return {"text": 'TOOL {"name":"calc","args":{"expr":"%s"}}' % m[1], "in": 10, "out": 10}
+            return {"text": f"[mock:{model}] " + (sys.split("CONTEXT:\n")[-1][:120] if "CONTEXT:" in sys else "ok"), "in": len(sys + u) // 4, "out": 20}
+        req = urllib.request.Request("https://api.anthropic.com/v1/messages",
+            json.dumps({"model": model, "max_tokens": max_tokens, "system": sys, "messages": msgs}).encode(),
+            {"x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json"})
+        r = json.load(urllib.request.urlopen(req, timeout=60))
+        return {"text": r["content"][0]["text"], "in": r["usage"]["input_tokens"], "out": r["usage"]["output_tokens"]}
+    # open-source models via any OpenAI-compatible server (Ollama, Groq, OpenRouter, vLLM, LM Studio)
+    h = {"content-type": "application/json"}
+    if key: h["authorization"] = "Bearer " + key
+    req = urllib.request.Request(c["url"].rstrip("/") + "/chat/completions",
+        json.dumps({"model": model, "max_tokens": max_tokens, "temperature": 0.3,
+                    "messages": [{"role": "system", "content": sys}] + msgs}).encode(), h)
+    try: r = json.load(urllib.request.urlopen(req, timeout=120))
+    except Exception as e: raise RuntimeError(f"Can't reach {c['url']} with model '{model}': {e}. Is the server running and the model pulled?")
+    u = r.get("usage") or {}
+    t = r["choices"][0]["message"]["content"] or ""
+    return {"text": t, "in": u.get("prompt_tokens", len(sys) // 4), "out": u.get("completion_tokens", len(t) // 4)}
 
 # ---------- PIPELINE ----------
 def chat(token, q):
@@ -103,14 +121,15 @@ def chat(token, q):
     if not can(c["role"], "chat"): raise PermissionError("no chat perm")
     q = guard_in(q)
     ctx = retrieve(q)
-    k = ckey(c["role"], q, ctx)
-    if k in CACHE: log("cache_hit", user=c["sub"]); return CACHE[k]
     model = route(q, ctx)
+    k = ckey(c["role"], q, ctx + cfg()["prov"] + model)
+    if k in CACHE: log("cache_hit", user=c["sub"]); return CACHE[k]
     sys, msgs = system(c["role"], ctx), [{"role": "user", "content": q}]
     r = llm(model, sys, msgs); tin, tout = r["in"], r["out"]
-    m = re.match(r'TOOL (\{.*\})', r["text"])
+    m = re.search(r'TOOL\s*(\{.*\})', r["text"], re.S)   # tolerate chatty open-source models
     if m:
-        j = json.loads(m[1]); res = tools_call(c["role"], j["name"], j["args"])
+        try: j = json.loads(m[1]); res = tools_call(c["role"], j["name"], j.get("args", {}))
+        except Exception: res = "bad tool call"
         msgs += [{"role": "assistant", "content": r["text"]}, {"role": "user", "content": f"TOOL RESULT: {res}"}]
         r = llm(model, sys, msgs); tin += r["in"]; tout += r["out"]
     out = guard_out(r["text"]); CACHE[k] = out
@@ -120,6 +139,7 @@ def chat(token, q):
 
 # ================= UI =================
 # users: {"name": {"pw": "...", "role": "..."}} in secrets, else demo accounts
+
 ss = st.session_state
 ss.setdefault("msgs", [])
 
@@ -127,7 +147,13 @@ ss.setdefault("msgs", [])
 with st.sidebar:
     ss.role = st.selectbox("Role (RBAC)", list(ROLES), index=list(ROLES).index("admin"))
     ss.user = "local"; ss.tok = issue_token(ss.user, ss.role, 3600)
-    st.caption("Mode: " + ("live API" if os.getenv("ANTHROPIC_API_KEY") else "mock (no API key)"))
+    p = st.selectbox("LLM backend", list(PROVIDERS), index=0)
+    d = PROVIDERS[p]; anth = p == "Anthropic"
+    url = "" if anth else st.text_input("Base URL", d[0], key=p + "u")
+    key = st.text_input("API key" + (" (blank for Ollama)" if not anth else ""), os.getenv("ANTHROPIC_API_KEY" if anth else "LLM_API_KEY", ""), type="password", key=p + "k")
+    sm, bg = st.text_input("Small model", d[1], key=p + "s"), st.text_input("Big model", d[2], key=p + "b")
+    ss.cfg = {"prov": p, "url": url.strip(), "small": sm.strip(), "big": bg.strip(), "key": key.strip()}
+    st.caption("Mode: mock (no API key)" if anth and not key else "Mode: live · " + p)
     st.write("Tools:", list(tools_list(ss.role)) or "none")
     if st.button("Clear chat"): ss.msgs = []; st.rerun()
     st.divider(); st.subheader("Metrics")
