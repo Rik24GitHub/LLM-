@@ -120,33 +120,16 @@ def chat(token, q):
 
 # ================= UI =================
 # users: {"name": {"pw": "...", "role": "..."}} in secrets, else demo accounts
-DEMO = False
-try: USERS = {k: dict(v) for k, v in st.secrets["users"].items()}
-except Exception:
-    DEMO = True; USERS = {r: {"pw": r, "role": r} for r in ("viewer", "analyst", "admin")}
-
 ss = st.session_state
-ss.setdefault("tok", None); ss.setdefault("msgs", [])
-
-# ---- 05 login ----
-if not ss.tok:
-    st.title("🧱 MiniLLM login")
-    if DEMO: st.caption("Demo: user/password = viewer, analyst or admin")
-    with st.form("login"):
-        u, p = st.text_input("User"), st.text_input("Password", type="password")
-        if st.form_submit_button("Sign in"):
-            if u in USERS and USERS[u]["pw"] == p:
-                ss.tok, ss.user, ss.role = issue_token(u, USERS[u]["role"], 8 * 3600), u, USERS[u]["role"]
-                st.rerun()
-            else: st.error("Wrong credentials")
-    st.stop()
+ss.setdefault("msgs", [])
 
 # ---- sidebar: 08 observability ----
 with st.sidebar:
-    st.write(f"**{ss.user}** · role `{ss.role}`")
+    ss.role = st.selectbox("Role (RBAC)", list(ROLES), index=list(ROLES).index("admin"))
+    ss.user = "local"; ss.tok = issue_token(ss.user, ss.role, 3600)
     st.caption("Mode: " + ("live API" if os.getenv("ANTHROPIC_API_KEY") else "mock (no API key)"))
     st.write("Tools:", list(tools_list(ss.role)) or "none")
-    if st.button("Logout"): ss.tok = None; ss.msgs = []; st.rerun()
+    if st.button("Clear chat"): ss.msgs = []; st.rerun()
     st.divider(); st.subheader("Metrics")
     ev = []
     if os.path.exists("minillm.log"):
